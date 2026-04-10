@@ -21,6 +21,8 @@ use rust_i18n::i18n;
 use server::Server;
 use shared::{types::UserEvent, with_gl, with_renderer_read, with_renderer_write};
 use std::{num::NonZeroU32, process::ExitCode, rc::Rc, time::Duration};
+use futures::executor::LocalPool;
+use futures::task::LocalSpawnExt;
 use tray::Tray;
 use webview::{WebView, WebViewEvent};
 use winit::{
@@ -46,6 +48,43 @@ struct Args {
     #[arg(short, long)]
     no_server: bool,
 }
+
+//use std::future;
+use mpris_server::{zbus::Result as ZResult, Metadata, PlaybackStatus, Player as MprisPlayer, Time, TrackId};
+use tracing::{debug};
+use crate::player::MpvPropertyValue;
+use crate::player::MpvPropertyValue::Float;
+
+enum MprisCommand {
+    SetPosition(Time),
+    SetPlaybackStatus(PlaybackStatus),
+    SetRate(f64),
+    Seeked(Time),
+    SetMetadata(Metadata),
+    // PlayPause,
+    // SetMetadata(Metadata),
+    // whatever else you need
+}
+
+async fn build_mpris() -> MprisPlayer {
+    debug!("Building MPRIS player");
+    let player = MprisPlayer::builder("com.stremio.Stremio")
+        .can_play(true)
+        .can_pause(true)
+        .can_seek(true)
+        .can_control(true)
+        .can_go_next(true)
+        .can_go_previous(true)
+        .identity("Stremio")
+        .desktop_entry("com.stremio.Stremio")
+        .build()
+        .await;
+    debug!("{:?}", player);
+    player.unwrap()
+}
+
+// TODO MPRIS: Take screenshot using commands/properties to use as artwork
+// TODO MPRIS:
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt::init();
@@ -77,6 +116,76 @@ fn main() -> ExitCode {
     let tray = Tray::new(config.tray);
     let mut app = App::new();
     let mut player = Player::new();
+    let mut metadata = Metadata::new();
+    //metadata.set_trackid(Some(TrackId::try_from("/placeholder").unwrap()));
+        //metadata.set_album(Some("placeholder".to_string()));
+    //metadata.set_artist(Some(vec!["placeholder".to_string()]));
+
+    player.observe_property("media-title".to_string());
+
+    use futures::{channel::mpsc, select, FutureExt, StreamExt};
+
+    let (mut tx, mut rx) = mpsc::unbounded::<MprisCommand>();
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<(String, Vec<String>)>();
+
+    use std::{rc::Rc, cell::RefCell};
+
+    std::thread::spawn(move || {
+        let mut pool = futures::executor::LocalPool::new();
+        let mpris_player = Rc::new(futures::executor::block_on(build_mpris()));
+        let mpris_player2 = Rc::clone(&mpris_player);
+        let spawner = pool.spawner();
+
+        spawner.spawn_local(async move {
+            mpris_player.run().await;
+        }).unwrap();
+
+        let cmd_tx_play_pause = cmd_tx.clone();
+        mpris_player2.connect_play_pause(move |_| {
+            cmd_tx_play_pause.send(("cycle".to_string(), vec!["pause".to_string()])).ok();
+        });
+        let cmd_tx_play = cmd_tx.clone();
+        mpris_player2.connect_play(move |_| {
+            cmd_tx_play.send(("set".to_string(), vec!["pause".to_string(), "no".to_string()])).ok();
+        });
+        let cmd_tx_pause = cmd_tx.clone();
+        mpris_player2.connect_pause(move |_| {
+            cmd_tx_pause.send(("set".to_string(), vec!["pause".to_string(), "yes".to_string()])).ok();
+        });
+
+        let cmd_tx_seek = cmd_tx.clone();
+        mpris_player2.connect_seek(move |_, time| {
+            cmd_tx_seek.send(("seek".to_string(), vec![time.as_secs().to_string()])).ok();
+        });
+        spawner.spawn_local(async move {
+            while let Some(cmd) = rx.next().await {
+                match cmd {
+                    MprisCommand::Seeked(t) => {
+                        //debug!("Setting position to {:?}", t);
+                        mpris_player2.seeked(t).await.ok();
+                    }
+                    MprisCommand::SetPosition(t) => {
+                        //debug!("Setting position to {:?}", t);
+                        mpris_player2.set_position(t);
+                    }
+                    MprisCommand::SetPlaybackStatus(status) => {
+                        debug!("Setting playback status to {:?}", status);
+                        mpris_player2.set_playback_status(status).await.ok();
+                    }
+                    MprisCommand::SetRate(rate) => {
+                        debug!("Setting rate to {:?}", rate);
+                        mpris_player2.set_rate(rate).await.ok();
+                    }
+                    MprisCommand::SetMetadata(m) => {
+                        debug!("Setting metadata to {:?}", m);
+                        mpris_player2.set_metadata(m).await.ok();
+                    }
+                }
+            }
+        }).unwrap();
+
+        pool.run();
+    });
 
     let mut event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
@@ -90,6 +199,10 @@ fn main() -> ExitCode {
     let mut needs_redraw = false;
 
     loop {
+        if let Ok(cmd) = cmd_rx.try_recv() {
+            player.command(cmd.0, cmd.1);
+        }
+
         let timeout = match needs_redraw {
             true => Some(Duration::ZERO),
             false => None,
@@ -277,8 +390,69 @@ fn main() -> ExitCode {
                 needs_redraw = true;
             }
             PlayerEvent::PropertyChange(property) => {
+                debug!("property: {} = {:?}", property.name(), property.value());
+                match property.name() {
+                    "pause" => {
+                        match property.value() {
+                            Ok(MpvPropertyValue::Bool(value)) => {
+                                if value {
+                                    tx.unbounded_send(MprisCommand::SetPlaybackStatus(PlaybackStatus::Paused));
+                                } else {
+                                    tx.unbounded_send(MprisCommand::SetPlaybackStatus(PlaybackStatus::Playing));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    "time-pos" => {
+                        match property.value() {
+                            Ok(MpvPropertyValue::Float(value)) => {
+                                tx.unbounded_send(MprisCommand::SetPosition(Time::from_secs(value as i64)));
+                            }
+                            _ => {debug!("shit!! {:?}", property.value()); return;}
+                        }
+                    }
+                    "speed" => {
+                        match property.value() {
+                            Ok(MpvPropertyValue::Float(value)) => {
+                                tx.unbounded_send(MprisCommand::SetRate(value));
+                            }
+                            _ => {debug!("shit!! {:?}", property.value()); return;}
+                        }
+                    }
+                    "media-title" => {
+                        match property.value() {
+                            Ok(MpvPropertyValue::String(title)) => {
+                                metadata.set_title(Some(title));
+                                tx.unbounded_send(MprisCommand::SetMetadata(metadata.clone()));
+                            }
+                            _ => {debug!("shit!! {:?}", property.value()); return;}
+                        }
+                    }
+                    "duration" => {
+                        match property.value() {
+                            Ok(MpvPropertyValue::Float(length)) => {
+                                metadata.set_length(Some(Time::from_secs(length as i64)));
+                                tx.unbounded_send(MprisCommand::SetMetadata(metadata.clone()));
+                            }
+                            _ => {debug!("shit!! {:?}", property.value()); return;}
+                        }
+                    }
+                    "path" => {
+                        match property.value() {
+                            Ok(MpvPropertyValue::String(path)) => {
+                                metadata.set_url(Some(path));
+                                tx.unbounded_send(MprisCommand::SetMetadata(metadata.clone()));
+                            }
+                            _ => {debug!("shit!! {:?}", property.value()); return;}
+                        }
+                    }
+                    _ => {}
+                }
+
                 let message = ipc::create_response(IpcEvent::Mpv(IpcEventMpv::Change(property)));
                 webview.post_message(message);
+
             }
         });
     }

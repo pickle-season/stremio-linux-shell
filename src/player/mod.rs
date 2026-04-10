@@ -15,7 +15,7 @@ use libmpv2::{
 use rust_i18n::t;
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
 use serde_json::{Number, Value};
-use tracing::error;
+use tracing::{debug, error};
 
 pub type GLContext = Rc<Display>;
 
