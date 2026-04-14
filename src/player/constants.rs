@@ -32,4 +32,5 @@ pub const STRING_PROPERTIES: &[&str] = &[
     "mute",
     "media-title",
     "metadata",
+    "filename"
 ];
